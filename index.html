@@ -1,0 +1,155 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>리듬 게임</title>
+<meta name="claude:search" content="4레인 리듬 게임입니다. 사용자가 가진 음악 파일(mp3 등)을 불러오면 소리의 박자를 분석해 노트를 자동으로 만들고, D F J K 키 또는 터치로 즐깁니다. 데모 비트도 있습니다. 피아노 타일, 오스(osu)나 DJMAX 같은 장르와 비슷합니다.">
+<style>
+:root{--bg:#f3f1ec;--fg:#1d1d1f;--card:#fff;--muted:#6b6b70;--accent:#d9480f;--stage:#14141c}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#101015;--fg:#f2f2f5;--card:#1b1b24;--muted:#9a9aa6;--accent:#ff8a4c}}
+:root[data-theme="dark"]{--bg:#101015;--fg:#f2f2f5;--card:#1b1b24;--muted:#9a9aa6;--accent:#ff8a4c}
+:root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Apple SD Gothic Neo","Noto Sans KR",sans-serif;display:flex;flex-direction:column;align-items:center;padding:12px}
+h1{font-size:20px;margin:4px 0}
+.panel{background:var(--card);border-radius:12px;padding:12px;width:100%;max-width:420px;margin-bottom:10px;display:flex;flex-wrap:wrap;gap:8px;align-items:center}
+button,select{font:inherit;padding:8px 12px;border-radius:8px;border:1px solid var(--muted);background:var(--bg);color:var(--fg)}
+button.go{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:700}
+input[type=file]{max-width:100%;color:var(--muted);font-size:13px}
+.hint{color:var(--muted);font-size:12px;width:100%;margin:0}
+canvas{background:var(--stage);border-radius:12px;touch-action:none;max-width:100%}
+</style>
+</head>
+<body>
+<h1>🎵 리듬 게임</h1>
+<div class="panel">
+  <input type="file" id="file" accept="audio/*">
+  <select id="diff">
+    <option value="0.36">쉬움</option>
+    <option value="0.24" selected>보통</option>
+    <option value="0.15">어려움</option>
+  </select>
+  <button class="go" id="start">시작</button>
+  <button id="demo">데모 비트로 시작</button>
+  <p class="hint" id="msg">Pixabay에서 받은 mp3를 선택하세요. 키: D F J K / 모바일은 화면 터치</p>
+</div>
+<canvas id="c"></canvas>
+<script>
+const $=id=>document.getElementById(id);
+const cv=$('c'),g=cv.getContext('2d');
+const W=Math.min(window.innerWidth-24,420),H=Math.min(Math.max(window.innerHeight-200,380),620);
+const dpr=window.devicePixelRatio||1;
+cv.width=W*dpr;cv.height=H*dpr;cv.style.width=W+'px';cv.style.height=H+'px';g.scale(dpr,dpr);
+const LANES=4,LW=W/LANES,HIT=H*0.84,FALL=1.4,KEYS=['d','f','j','k'],COLORS=['#ff5d8f','#ffb703','#4cc9f0','#80ed99'];
+let actx=null,buffer=null,src=null,notes=[],t0=0,state='idle',score=0,combo=0,maxCombo=0,counts={P:0,G:0,M:0},flash=[0,0,0,0],judge={txt:'',t:0,c:'#fff'};
+
+function ctx(){if(!actx)actx=new (window.AudioContext||window.webkitAudioContext)();return actx}
+function msg(s){$('msg').textContent=s}
+
+function demoBuffer(){
+  const a=ctx(),sr=a.sampleRate,len=sr*40,b=a.createBuffer(1,len,sr),d=b.getChannelData(0);
+  for(let beat=0;beat<80;beat++){
+    const s=Math.floor(beat*0.5*sr),kick=beat%2===0;
+    for(let i=0;i<sr*0.15&&s+i<len;i++){
+      const e=Math.exp(-i/(sr*0.04));
+      d[s+i]+=kick?Math.sin(2*Math.PI*(120-600*i/sr*0.3)*i/sr)*e*0.8:(Math.random()*2-1)*e*0.4;
+    }
+  }
+  return b;
+}
+
+function makeMap(buf,minGap){
+  const d=buf.getChannelData(0),sr=buf.sampleRate,hop=512,n=Math.floor(d.length/hop),en=new Float32Array(n);
+  for(let i=0;i<n;i++){let s=0;for(let j=0;j<hop;j+=2){const v=d[i*hop+j];s+=v*v}en[i]=s}
+  const out=[];let last=-9,lane=0;
+  for(let i=8;i<n-1;i++){
+    let m=0;for(let k=1;k<=8;k++)m+=en[i-k];m/=8;
+    const flux=en[i]-m,t=i*hop/sr;
+    if(flux>m*0.8+0.02&&en[i]>=en[i-1]&&en[i]>=en[i+1]&&t-last>=minGap&&t>2){
+      let nl=(lane+1+Math.floor(Math.random()*3))%LANES;lane=nl;
+      out.push({t,lane:nl,done:false});last=t;
+    }
+  }
+  return out;
+}
+
+async function begin(buf){
+  const a=ctx();await a.resume();
+  buffer=buf;notes=makeMap(buf,parseFloat($('diff').value));
+  if(notes.length<5){msg('박자를 찾지 못했어요. 다른 곡을 선택해 보세요.');return}
+  score=0;combo=0;maxCombo=0;counts={P:0,G:0,M:0};
+  if(src)try{src.stop()}catch(e){}
+  src=a.createBufferSource();src.buffer=buf;src.connect(a.destination);
+  t0=a.currentTime+2;src.start(t0);state='play';
+  msg('노트 '+notes.length+'개 · 준비!');
+}
+
+$('start').onclick=async()=>{
+  const f=$('file').files[0];
+  if(!f){msg('먼저 음악 파일을 선택하세요 (또는 데모 비트로 시작).');return}
+  msg('곡 분석 중...');
+  try{const ab=await f.arrayBuffer();const buf=await ctx().decodeAudioData(ab);await begin(buf)}
+  catch(e){msg('파일을 읽을 수 없어요. mp3/wav/ogg 파일인지 확인해 주세요.')}
+};
+$('demo').onclick=()=>begin(demoBuffer());
+
+function now(){return actx.currentTime-t0}
+function setJudge(txt,c){judge={txt,t:performance.now(),c}}
+function press(l){
+  if(state!=='play')return;
+  flash[l]=1;
+  const tm=now();let best=null;
+  for(const n of notes){if(!n.done&&n.lane===l&&Math.abs(n.t-tm)<0.15&&(!best||n.t<best.t))best=n}
+  if(!best)return;
+  const df=Math.abs(best.t-tm);best.done=true;
+  if(df<0.06){counts.P++;score+=300+combo*2;combo++;setJudge('PERFECT','#ffd60a')}
+  else{counts.G++;score+=100+combo;combo++;setJudge('GOOD','#4cc9f0')}
+  maxCombo=Math.max(maxCombo,combo);
+}
+addEventListener('keydown',e=>{if(e.repeat)return;const l=KEYS.indexOf(e.key.toLowerCase());if(l>=0)press(l)});
+cv.addEventListener('pointerdown',e=>{const r=cv.getBoundingClientRect();press(Math.min(3,Math.max(0,Math.floor((e.clientX-r.left)/r.width*LANES))))});
+
+function rr(x,y,w,h,r){g.beginPath();g.roundRect?g.roundRect(x,y,w,h,r):g.rect(x,y,w,h);g.fill()}
+
+function draw(){
+  requestAnimationFrame(draw);
+  g.clearRect(0,0,W,H);
+  for(let l=0;l<LANES;l++){
+    g.fillStyle=`rgba(255,255,255,${0.03+flash[l]*0.14})`;g.fillRect(l*LW,0,LW,H);
+    flash[l]=Math.max(0,flash[l]-0.08);
+    g.fillStyle='rgba(255,255,255,0.12)';g.fillRect(l*LW,0,1,H);
+  }
+  g.fillStyle='rgba(255,255,255,0.7)';g.fillRect(0,HIT,W,3);
+  g.font='bold 14px system-ui';g.textAlign='center';
+  for(let l=0;l<LANES;l++){g.fillStyle=COLORS[l];g.fillText(KEYS[l].toUpperCase(),l*LW+LW/2,HIT+30)}
+  if(state==='play'){
+    const tm=now();
+    if(tm<0){g.fillStyle='#fff';g.font='bold 40px system-ui';g.fillText(Math.ceil(-tm),W/2,H/2)}
+    for(const n of notes){
+      if(n.done)continue;
+      if(tm-n.t>0.15){n.done=true;counts.M++;combo=0;setJudge('MISS','#ff5d5d');continue}
+      const y=HIT-(n.t-tm)/FALL*HIT;
+      if(y<-20||y>H)continue;
+      g.fillStyle=COLORS[n.lane];rr(n.lane*LW+6,y-9,LW-12,18,6);
+    }
+    if(tm>buffer.duration+0.5){state='end';msg('끝! 다시 하려면 시작을 누르세요.')}
+  }
+  g.fillStyle='#fff';g.textAlign='left';g.font='bold 18px system-ui';g.fillText(String(score).padStart(7,'0'),10,26);
+  g.textAlign='center';
+  if(combo>1){g.font='bold 28px system-ui';g.fillText(combo+' COMBO',W/2,H*0.35)}
+  if(performance.now()-judge.t<500){g.fillStyle=judge.c;g.font='bold 22px system-ui';g.fillText(judge.txt,W/2,H*0.5)}
+  if(state==='end'){
+    g.fillStyle='rgba(0,0,0,0.75)';g.fillRect(0,0,W,H);
+    g.fillStyle='#fff';g.font='bold 28px system-ui';g.fillText('결과',W/2,H*0.3);
+    g.font='18px system-ui';
+    g.fillText('점수 '+score,W/2,H*0.4);
+    g.fillText('최대 콤보 '+maxCombo,W/2,H*0.47);
+    g.fillText(`Perfect ${counts.P} · Good ${counts.G} · Miss ${counts.M}`,W/2,H*0.54);
+  }
+  if(state==='idle'){g.fillStyle='rgba(255,255,255,0.6)';g.font='16px system-ui';g.fillText('음악 파일을 선택하고 시작을 누르세요',W/2,H/2)}
+}
+draw();
+</script>
+</body>
+</html>
